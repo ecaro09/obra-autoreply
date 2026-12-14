@@ -12,6 +12,9 @@ GRAPH = 'https://graph.facebook.com/' + os.environ.get('META_GRAPH_VERSION', 'v2
 def graph(path, params=None, payload=None):
     if not PAGE_TOKEN:
         raise ValueError('Page token is not configured')
+    params = dict(params or {})
+    if APP_SECRET:
+        params['appsecret_proof'] = hmac.new(APP_SECRET.encode(), PAGE_TOKEN.encode(), hashlib.sha256).hexdigest()
     response = requests.request('POST' if payload is not None else 'GET', GRAPH + '/' + path,
         params=params, json=payload, headers={'Authorization':'Bearer '+PAGE_TOKEN}, timeout=20)
     result = response.json()
