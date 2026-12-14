@@ -1,10 +1,11 @@
 from flask import Flask, request, jsonify
-import requests, os
+import requests, os, hmac, hashlib
 
 app = Flask(__name__)
 
 PAGE_TOKEN   = os.environ.get("PAGE_TOKEN")
-VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "OBRA2026")
+VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "")
+APP_SECRET = os.environ.get("META_APP_SECRET", "")
 PAGE_ID      = "291919391185010"
 
 # ─── REPLIES (original intact + new ones added) ───────────────────────────────
@@ -106,41 +107,30 @@ def send_msg(psid, text):
 def home():
     return "✅ OBRA Auto-Reply Bot is Running!"
 
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "pageTokenConfigured": bool(PAGE_TOKEN), "verifyTokenConfigured": bool(VERIFY_TOKEN), "signatureVerificationConfigured": bool(APP_SECRET), "inboxApiReady": False, "autoRepliesEnabled": False})
+
 @app.route("/webhook", methods=["GET"])
 def verify():
-    if request.args.get("hub.verify_token") == VERIFY_TOKEN:
-        return request.args.get("hub.challenge")
+    supplied = request.args.get("hub.verify_token", "")
+    challenge = request.args.get("hub.challenge", "")
+    if VERIFY_TOKEN and request.args.get("hub.mode") == "subscribe" and challenge and hmac.compare_digest(supplied, VERIFY_TOKEN):
+        return challenge, 200, {"Content-Type": "text/plain"}
     return "Invalid verify token", 403
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    if not APP_SECRET:
+        return jsonify({"error": "Webhook signing secret not configured"}), 503
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(APP_SECRET.encode(), request.get_data(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return jsonify({"error": "Invalid webhook signature"}), 401
     data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"status":"ok"})
-    for entry in data.get("entry", []):
-        for event in entry.get("messaging", []):
-            psid = event["sender"]["id"]
-            if psid == PAGE_ID:
-                continue
-            if "postback" in event:
-                payload = event["postback"].get("payload","")
-                intent  = POSTBACK_MAP.get(payload, "default")
-                reply   = REPLIES.get(intent, REPLIES["default"])
-                send_msg(psid, reply.replace("{name}",""))
-            elif "message" in event:
-                msg_data = event["message"]
-                if msg_data.get("is_echo"):
-                    continue
-                # Skip attachments — human verifies payment screenshots
-                if msg_data.get("attachments"):
-                    continue
-                msg = msg_data.get("text","")
-                if not msg:
-                    continue
-                intent = classify(msg)
-                reply  = REPLIES.get(intent, REPLIES["default"])
-                send_msg(psid, reply.replace("{name}",""))
-    return jsonify({"status":"ok"})
-
+    if not isinstance(data, dict) or data.get("object") != "page":
+        return jsonify({"error": "Invalid Page event"}), 400
+    # Outbound automation remains paused until human takeover and delay controls are implemented.
+    return jsonify({"status": "received", "autoReply": "paused"})
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 3000)))
