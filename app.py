@@ -1,5 +1,6 @@
 from flask import Flask, request, jsonify
-import os, hmac, hashlib, requests, re
+import os, hmac, hashlib, requests, re, time, threading
+from collections import OrderedDict
 
 app = Flask(__name__)
 PAGE_ID = '291919391185010'
@@ -8,6 +9,58 @@ VERIFY_TOKEN = os.environ.get('VERIFY_TOKEN', '')
 APP_SECRET = os.environ.get('META_APP_SECRET', '')
 ADMIN_KEY = os.environ.get('INBOX_ADMIN_KEY', '')
 GRAPH = 'https://graph.facebook.com/' + os.environ.get('META_GRAPH_VERSION', 'v27.0')
+
+# Bounded runtime cache: not historical attribution and not durable across deploys.
+REFERRAL_CACHE = OrderedDict()
+REFERRAL_LOCK = threading.Lock()
+REFERRAL_TTL = 7 * 24 * 60 * 60
+
+def clean_referral(value, timestamp):
+    if not isinstance(value, dict): return None
+    ad = value.get('ads_context_data') if isinstance(value.get('ads_context_data'), dict) else {}
+    out = {k: str(value[k])[:200] for k in ('source','type','ad_id','ref') if isinstance(value.get(k),(str,int))}
+    context = {k: str(ad[k])[:2048] for k in ('ad_title','photo_url','video_url','post_id','product_id') if isinstance(ad.get(k),(str,int))}
+    if context: out['ads_context_data'] = context
+    if not out: return None
+    out['eventTimestamp'] = timestamp
+    return out
+
+def capture_context(body, now=None):
+    now = time.time() if now is None else now
+    for entry in body.get('entry', []):
+        if not isinstance(entry,dict) or str(entry.get('id')) != PAGE_ID: continue
+        for event in entry.get('messaging', []):
+            if not isinstance(event,dict) or str((event.get('recipient') or {}).get('id')) != PAGE_ID: continue
+            psid = str((event.get('sender') or {}).get('id',''))
+            if not re.fullmatch(r'[0-9]{1,40}', psid): continue
+            msg = event.get('message') if isinstance(event.get('message'),dict) else {}
+            postback = event.get('postback') if isinstance(event.get('postback'),dict) else {}
+            referral = clean_referral(event.get('referral') or msg.get('referral') or postback.get('referral'), event.get('timestamp'))
+            pictures = []
+            for item in msg.get('attachments', []):
+                if isinstance(item,dict) and item.get('type')=='image' and isinstance(item.get('payload'),dict):
+                    url=item['payload'].get('url')
+                    if isinstance(url,str) and url.startswith('https://'): pictures.append({'messageId':str(msg.get('mid',''))[:160],'url':url[:4096]})
+            if not referral and not pictures: continue
+            with REFERRAL_LOCK:
+                previous=REFERRAL_CACHE.pop(psid, {})
+                REFERRAL_CACHE[psid]={'capturedAt':now,'referrals':(previous.get('referrals',[])+([referral] if referral else []))[-5:],'images':(previous.get('images',[])+pictures)[-20:]}
+                for key in list(REFERRAL_CACHE):
+                    if now-REFERRAL_CACHE[key]['capturedAt']>REFERRAL_TTL: REFERRAL_CACHE.pop(key,None)
+                while len(REFERRAL_CACHE)>1000: REFERRAL_CACHE.popitem(last=False)
+
+@app.get('/api/conversations/<cid>/context')
+def conversation_context(cid):
+    data=owned_conversation(cid)
+    customers=[str(p['id']) for p in data.get('participants',{}).get('data',[]) if str(p.get('id'))!=PAGE_ID]
+    entries=[]
+    with REFERRAL_LOCK:
+        for customer in customers:
+            item=REFERRAL_CACHE.get(customer)
+            if item and time.time()-item['capturedAt']<=REFERRAL_TTL: entries.append(item)
+    referrals=[r for item in entries for r in item.get('referrals',[])]
+    pictures=[r for item in entries for r in item.get('images',[])]
+    return jsonify(referrals=referrals,images=pictures,source='verified-webhook-runtime-cache',historicalBackfill=False,nativeSavedRepliesSynced=False,note='Only verified webhook events received by this process are available. Cache expires after 7 days and clears on restart/deploy. Missing referral does not mean organic traffic. Native Page saved replies are not synced.')
 
 def graph(path, params=None, payload=None):
     if not PAGE_TOKEN:
@@ -67,7 +120,7 @@ def owned_conversation(cid):
 @app.get('/api/conversations/<cid>/messages')
 def messages(cid):
     owned_conversation(cid)
-    params={'fields':'id,message,created_time,from,attachments','limit':50}
+    params={'fields':'id,message,created_time,from,attachments{id,name,image_data,generic_template}','limit':50}
     if request.args.get('after'): params['after']=request.args['after']
     data=graph(cid+'/messages',params)
     return jsonify(messages=data.get('data',[]),after=data.get('paging',{}).get('cursors',{}).get('after') if data.get('paging',{}).get('next') else None)
@@ -100,10 +153,12 @@ def webhook():
         return jsonify(error='Invalid signature'),401
     body=request.get_json(silent=True)
     if not isinstance(body,dict) or body.get('object')!='page': return jsonify(error='Invalid event'),400
-    # History is read directly from Meta. Webhooks never trigger automated sends.
+    # Capture only this Page's verified events. Never send automatically.
+    capture_context(body)
     return jsonify(status='received',autoReply='paused')
 
 @app.get('/')
 def home(): return jsonify(service='OBRA Inbox API',status='ok')
 
 if __name__=='__main__': app.run(host='0.0.0.0',port=int(os.environ.get('PORT','3000')))
+
