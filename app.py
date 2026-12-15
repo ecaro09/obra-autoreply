@@ -91,9 +91,114 @@ def bad_meta(error):
 def network_error(error):
     return jsonify(error='Meta connection unavailable; retry later'), 502
 
+
+def timer(op, **data):
+    r=requests.post('https://xmxiwlnlmeqznhtkgfde.supabase.co/rest/v1/rpc/obra_timer',
+        headers={'apikey':os.environ['OBRA_PUBLIC_KEY'],'x-obra-key':os.environ['OBRA_TIMER_KEY']},
+        json=dict(op=op,**data),timeout=5,allow_redirects=False)
+    r.raise_for_status()
+    return r.json() if r.content else None
+
+def latest(u):
+    rows=graph(PAGE_ID+'/conversations',{'platform':'messenger','user_id':u,'fields':'id,participants','limit':2})['data']
+    if len(rows)!=1 or {p['id'] for p in rows[0]['participants']['data']}!={u,PAGE_ID}:
+        raise ValueError('Ambiguous thread')
+    return graph(rows[0]['id']+'/messages',{'fields':'id,from,message','limit':3})['data']
+
+def answer_for(text):
+    s=text.lower()
+    if re.search(r'\b(stop|unsubscribe|cancel|human|agent|refund|complaint|salamat|thanks)\b',s):
+        return ''
+    if re.search(r'bayad|paid|payment|receipt|gcash',s):
+        return 'Salamat po. Kailangan muna ng verification ng team bago ma-confirm ang payment. May order reference na po ba kayo?'
+    if re.search(r'deliver|shipping|dumating|natanggap',s):
+        return 'Para ma-check ng team ang delivery, ano pong order reference o delivery city ninyo?'
+    if re.search(r'catalog|brochure|price list|pricelist',s):
+        return 'Narito po ang OBRA catalog https://tinyurl.com/obra-product-catalog2027\nAling model at ilang units po ang gusto ninyong ipa-quote?'
+    if re.search(r'price|magkano|how much|quote|quotation|available|\bhm\b',s):
+        return 'Para ma-check ang presyo at availability, paki-send po ang model o larawan, quantity at delivery city kung wala pa sa chat.'
+    return 'Salamat po sa pag-message sa OBRA Office Furniture! Kung product inquiry ito, anong item at ilang units po ang kailangan ninyo?'
+
+def intake(e):
+    try:
+        m=e.get('message') or {}
+        u=e['sender']['id']
+        dest=e['recipient']['id']
+        if not m.get('mid') or abs(time.time()-e['timestamp']/1000)>60: return
+        if u==PAGE_ID and m.get('is_echo'):
+            time.sleep(2)
+            timer('agent',u=dest,m=m['mid'])
+            return
+        if dest!=PAGE_ID or m.get('is_echo') or not m.get('text') or not timer('status'): return
+        msg=answer_for(m['text'])
+        if not msg:
+            timer('agent',u=u)
+            return
+        for delay in (1,3,6):
+            time.sleep(delay)
+            rows=latest(u)
+            if rows and rows[0]['id']==m['mid'] and rows[0]['from']['id']==u:
+                timer('incoming',u=u,m=m['mid'],ms=e['timestamp'],msg=msg,oldchat=len(rows)>1)
+                return
+        app.logger.warning('Timer skipped unmatched event')
+    except Exception as exc:
+        app.logger.warning('Timer intake failed %s',type(exc).__name__)
+
+def dispatch(q):
+    u=q['customer_id']
+    args=dict(j=q['id'],u=u)
+    state='cancelled'
+    mid=''
+    try:
+        rows=latest(u)
+        if not rows or rows[0]['id']!=q['source_message_id'] or rows[0]['from']['id']!=u:
+            if rows and rows[0]['from']['id']==PAGE_ID: timer('agent',u=u,m=rows[0]['id'])
+            return
+        if not timer('check',**args): return
+        state='delivery_unknown'
+        mid=graph(PAGE_ID+'/messages',payload={'recipient':{'id':u},'messaging_type':'RESPONSE','message':{'text':q['reply_text']}}).get('message_id','')
+        if mid: state='sent'
+    finally:
+        timer(state,m=mid,**args)
+
+def runner():
+    while True:
+        try:
+            job=timer('claim')
+            if job: dispatch(job)
+        except Exception as exc:
+            app.logger.warning('Timer worker failed %s',type(exc).__name__)
+        time.sleep(4)
+
+from concurrent.futures import ThreadPoolExecutor
+events=ThreadPoolExecutor(max_workers=6)
+worker=None
+worker_lock=threading.Lock()
+@app.before_request
+def start_timer():
+    global worker
+    if os.getenv('OBRA_TIMER_KEY') and os.getenv('OBRA_PUBLIC_KEY'):
+        with worker_lock:
+            if not worker or not worker.is_alive():
+                worker=threading.Thread(target=runner,daemon=True)
+                worker.start()
+
+@app.post('/api/conversations/<cid>/release')
+def release_timer(cid):
+    ids=[p['id'] for p in owned_conversation(cid)['participants']['data'] if p['id']!=PAGE_ID]
+    if len(ids)!=1: raise ValueError('Ambiguous conversation')
+    return jsonify(released=timer('release',u=ids[0]))
+
+
 @app.get('/health')
 def health():
-    return jsonify(status='ok', pageTokenConfigured=bool(PAGE_TOKEN), signatureVerificationConfigured=bool(APP_SECRET), inboxApiReady=bool(PAGE_TOKEN and ADMIN_KEY), autoRepliesEnabled=False)
+    active=ready=False
+    try:
+        flag=timer('status')
+        ready=bool(worker and worker.is_alive() and isinstance(flag,bool))
+        active=ready and flag
+    except Exception: pass
+    return jsonify(timerConnected=active is True or ready,status='ok', pageTokenConfigured=bool(PAGE_TOKEN), signatureVerificationConfigured=bool(APP_SECRET), inboxApiReady=bool(PAGE_TOKEN and ADMIN_KEY), autoRepliesEnabled=active)
 
 @app.get('/api/connection')
 def connection():
@@ -134,6 +239,9 @@ def send(cid):
     text=body.get('text','')
     if not isinstance(text,str) or not text.strip() or len(text)>2000:
         return jsonify(error='Message must contain 1–2000 characters'),400
+    if worker:
+        try: timer('agent',u=recipients[0])
+        except Exception: app.logger.warning('Timer takeover unavailable')
     result=graph(PAGE_ID+'/messages',payload={'recipient':{'id':recipients[0]},'messaging_type':'RESPONSE','message':{'text':text.strip()}})
     return jsonify(sent=True,message_id=result.get('message_id'))
 
@@ -153,9 +261,13 @@ def webhook():
         return jsonify(error='Invalid signature'),401
     body=request.get_json(silent=True)
     if not isinstance(body,dict) or body.get('object')!='page': return jsonify(error='Invalid event'),400
-    # Capture only this Page's verified events. Never send automatically.
+
     capture_context(body)
-    return jsonify(status='received',autoReply='paused')
+    for entry in body.get('entry',[]):
+        if worker and entry.get('id')==PAGE_ID:
+            for event in entry.get('messaging',[]):
+                if event.get('message'): events.submit(intake,event)
+    return jsonify(status='received')
 
 @app.get('/')
 def home(): return jsonify(service='OBRA Inbox API',status='ok')
