@@ -6,7 +6,12 @@ Facebook Messenger auto-reply webhook for OBRA Office Furniture page.
 
 ### Environment Variables (set in Render/Railway)
 - `PAGE_TOKEN` = your Facebook Page Access Token
-- `VERIFY_TOKEN` = OBRA2026
+- `VERIFY_TOKEN` = a random string you choose (same value goes in the Meta webhook settings)
+- `META_APP_SECRET` = Meta app secret (webhook signature check; webhook returns 503 without it)
+- `INBOX_ADMIN_KEY` = key for the protected /api endpoints
+- `OBRA_TIMER_KEY`, `OBRA_PUBLIC_KEY` = Supabase keys; the reply worker only starts when both are set
+
+Never commit these values. Set them in the Render dashboard only.
 
 ### Deploy on Render.com
 1. Connect this GitHub repo to Render
@@ -19,7 +24,7 @@ Facebook Messenger auto-reply webhook for OBRA Office Furniture page.
 1. Go to developers.facebook.com → your app
 2. Messenger → Webhooks → Edit
 3. Callback URL: https://your-render-url.onrender.com/webhook
-4. Verify Token: OBRA2026
+4. Verify Token: the same value as `VERIFY_TOKEN`
 5. Subscribe to: messages, messaging_postbacks
 
 ## Keywords Handled

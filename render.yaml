@@ -5,8 +5,18 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn app:app
+    healthCheckPath: /health
     envVars:
+      # Secrets: set values in the Render dashboard, never in this file.
       - key: PAGE_TOKEN
-        value: EAADhsxfbE8sBRiYHVjbHaxBXiab2eatapWQLAF3LtyxGAbRp3Q7R2JYoTAaoDw52GhBusOnhSQGpX3dxeN2fUsbigah87FxF84gEvhSfZA57VO8MndH4DkYCsD1MnHyY7rMksUZCL0Xkz9eCxiPK6q7L3khhoKkA1pj1T51aIJ15ZBQDrfZCEZCp59VZCIqRQvj1tMO9BfBtLUCUII7AZDZD
+        sync: false
       - key: VERIFY_TOKEN
-        value: OBRA2026
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: INBOX_ADMIN_KEY
+        sync: false
+      - key: OBRA_TIMER_KEY
+        sync: false
+      - key: OBRA_PUBLIC_KEY
+        sync: false
